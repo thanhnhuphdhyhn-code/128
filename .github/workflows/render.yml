@@ -1,0 +1,159 @@
+# Dựng video "con tàu đắm (Sáng tạo hay Sinh tồn)" trên GitHub Actions: 1080x1920, 45fps, 4272 khung (94,9 giây).
+# Gốc repo chỉ cần project.zip và file này. Hình và tiếng Minecraft tải thẳng từ máy chủ Mojang lúc chạy, không nằm trong repo.
+name: Render video con tau dam
+on:
+  workflow_dispatch:
+    inputs:
+      chunk_frames:
+        description: Số khung mỗi máy (4272 khung, tối đa 20 máy)
+        default: "214"
+      max_mb:
+        description: Dung lượng tối đa của video, MB (47 = luôn dưới 50 MB)
+        default: "47"
+permissions:
+  contents: read
+env:
+  MC_VERSION: "26.3"
+  TOTAL: "4272"
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.p.outputs.matrix }}
+      count: ${{ steps.p.outputs.count }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Giải nén project.zip
+        working-directory: ${{ github.workspace }}
+        run: |
+          test -f project.zip || { echo "::error::Không thấy project.zip ở thư mục gốc của repo"; exit 1; }
+          unzip -q -o project.zip && test -f engine/package.json
+      - name: Chia việc
+        id: p
+        env:
+          CHUNK: ${{ inputs.chunk_frames }}
+        run: |
+          python3 - <<'PY'
+          import json, math, os
+          T = int(os.environ["TOTAL"]); raw = os.environ.get("CHUNK", "").strip()
+          c = int(raw) if raw.isdigit() and int(raw) > 0 else 214
+          c = max(c, math.ceil(T / 20)); c += c % 2
+          parts = [{"k": f"{i:02d}", "s": s, "e": min(T, s + c)} for i, s in enumerate(range(0, T, c))]
+          assert len(parts) <= 20 and parts[-1]["e"] == T
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("matrix=" + json.dumps({"include": parts}) + "\n"); f.write(f"count={len(parts)}\n")
+          print(len(parts), "máy, mỗi máy", c, "khung")
+          PY
+
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Giải nén project.zip
+        working-directory: ${{ github.workspace }}
+        run: unzip -q -o project.zip && test -f engine/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Cài công cụ
+        run: |
+          sudo apt-get update -qq || true
+          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
+          python3 -m pip install --quiet numpy pillow
+      - name: Cài thư viện
+        working-directory: ${{ github.workspace }}/engine
+        run: npm ci --no-audit --no-fund || npm ci --no-audit --no-fund
+      - name: Tải Minecraft và dựng bối cảnh
+        working-directory: ${{ github.workspace }}/engine
+        run: |
+          python3 scripts/wreck/get_jar.py "$MC_VERSION" "$RUNNER_TEMP/client.jar"
+          python3 -I tools/mc_extract.py --jar "$RUNNER_TEMP/client.jar"
+          python3 scripts/mc_fx_textures.py
+          python3 scripts/wreck/stage.py "$RUNNER_TEMP/client.jar"
+          python3 scripts/wreck/shots.py
+          python3 scripts/wreck/check_files.py
+      - name: Render phần ${{ matrix.k }}
+        working-directory: ${{ github.workspace }}/engine
+        env:
+          S: ${{ matrix.s }}
+          E: ${{ matrix.e }}
+          K: ${{ matrix.k }}
+          CONC: "1"
+          REMOTION_GL: swangle
+        run: |
+          set -u
+          node scripts/wreck/render.mjs bundle
+          M=$(( (S + E) / 2 ))
+          export REUSE_BUNDLE=1
+          mkdir -p "$GITHUB_WORKSPACE/parts"
+          node scripts/wreck/render.mjs chunk "$S" "$M" "$RUNNER_TEMP/a.mp4" > a.log 2>&1 & P1=$!
+          node scripts/wreck/render.mjs chunk "$M" "$E" "$RUNNER_TEMP/b.mp4" > b.log 2>&1 & P2=$!
+          R1=0; wait "$P1" || R1=$?
+          R2=0; wait "$P2" || R2=$?
+          for L in a.log b.log; do echo "== $L"; grep -v 404 "$L" | tail -n 25 || true; done
+          if [ "$R1" -ne 0 ] || [ "$R2" -ne 0 ]; then echo "::error::Render lỗi ở phần $K (mã $R1 / $R2)"; exit 1; fi
+          printf "file '%s'\nfile '%s'\n" "$RUNNER_TEMP/a.mp4" "$RUNNER_TEMP/b.mp4" > list.txt
+          ffmpeg -v error -y -f concat -safe 0 -i list.txt -c copy "$GITHUB_WORKSPACE/parts/part_$K.mp4"
+          N=$(ffprobe -v error -select_streams v:0 -count_packets -show_entries stream=nb_read_packets -of csv=p=0 "$GITHUB_WORKSPACE/parts/part_$K.mp4" | tr -d ', ')
+          echo "phần $K: $N khung"
+          test "$N" -eq $(( E - S )) || { echo "::error::Phần $K có $N khung, cần $(( E - S ))"; exit 1; }
+          ffmpeg -hide_banner -i "$GITHUB_WORKSPACE/parts/part_$K.mp4" -vf "crop=iw:ih*0.6:0:0,blackframe=amount=99:threshold=8" -an -f null - 2>&1 | grep -c "pblack:" > black.txt || true
+          test "$(cat black.txt)" -eq 0 || { echo "::error::Phần $K có $(cat black.txt) khung đen, bấm Re-run failed jobs"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.k }}
+          path: parts/part_${{ matrix.k }}.mp4
+          retention-days: 3
+          overwrite: true
+          if-no-files-found: error
+
+  merge:
+    needs: [plan, render]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Giải nén project.zip
+        working-directory: ${{ github.workspace }}
+        run: unzip -q -o project.zip && test -f engine/package.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Cài công cụ
+        run: |
+          sudo apt-get update -qq || true
+          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
+          python3 -m pip install --quiet numpy scipy
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-*
+          path: parts
+          merge-multiple: true
+      - name: Tiếng Minecraft
+        working-directory: ${{ github.workspace }}/engine
+        run: |
+          python3 scripts/wreck/shots.py
+          python3 scripts/wreck/sound.py plan
+          python3 scripts/wreck/sound.py build "$MC_VERSION"
+          test -s projects/wreck/audio/build/out/sfx_main.wav
+      - name: Ghép và trộn tiếng
+        working-directory: ${{ github.workspace }}
+        env:
+          COUNT: ${{ needs.plan.outputs.count }}
+          MAX_MB: ${{ inputs.max_mb }}
+        run: python3 engine/scripts/wreck/merge.py parts "$COUNT" "$TOTAL" "${MAX_MB:-47}" con-tau-dam.mp4
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: video-hoan-chinh
+          path: con-tau-dam.mp4
+          if-no-files-found: warn
